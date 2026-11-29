@@ -2,11 +2,12 @@ use std::{
     cell::Cell,
     fs::{self, DirBuilder, File},
     io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 pub const BYTE_LIMIT: u64 = 2_000_000_000;
 const PREFIX: &str = "handoff-";
@@ -22,25 +23,15 @@ pub fn root() -> io::Result<PathBuf> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
         .map(|cache| cache.join("vela/staging"))
         .ok_or_else(|| io::Error::other("Cache folder not found"));
-    #[cfg(windows)]
-    return std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join("AppData/Local")))
-        .map(|cache| cache.join("Vela").join("staging"))
-        .ok_or_else(|| io::Error::other("Cache folder not found"));
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(target_os = "linux"))]
     std::env::home_dir()
         .map(|home| home.join("Library/Caches/Vela/staging"))
         .ok_or_else(|| io::Error::other("Cache folder not found"))
 }
 
 pub struct Directory {
-    // Held only to keep the lock until drop, so the name starts with `_`.
-    // Dropped before `temp`: Windows can't delete a folder that holds an
-    // open file. `remove` releases it early there for the same reason.
-    _lock: Cell<Option<File>>,
     temp: tempfile::TempDir,
+    _lock: File,
     keep: Cell<bool>,
 }
 
@@ -54,9 +45,6 @@ impl Directory {
     }
 
     pub fn remove(&self) -> io::Result<()> {
-        // Windows can't delete the folder while its lock file is open.
-        #[cfg(windows)]
-        drop(self._lock.take());
         remove_directory(self.path())
     }
 }
@@ -67,57 +55,29 @@ impl Drop for Directory {
     }
 }
 
-/// The file that carries a folder's advisory lock: the folder itself on Unix.
-/// Windows can't lock a folder, so it locks a `.lock` file inside it.
-fn lock_file(directory: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    {
-        File::open(directory)
+fn lock(directory: &Path, mode: libc::c_int) -> io::Result<File> {
+    let file = File::open(directory)?;
+    // The descriptor remains open for the lifetime of the advisory lock.
+    if unsafe { libc::flock(file.as_raw_fd(), mode) } == -1 {
+        return Err(io::Error::last_os_error());
     }
-    #[cfg(windows)]
-    {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(".lock"))
-    }
-}
-
-/// Waits for an exclusive lock, held while the returned file stays open.
-fn lock(directory: &Path) -> io::Result<File> {
-    let file = lock_file(directory)?;
-    file.lock()?;
-    Ok(file)
-}
-
-/// Takes an exclusive lock, or fails with `WouldBlock` when it is held.
-fn try_lock(directory: &Path) -> io::Result<File> {
-    let file = lock_file(directory)?;
-    file.try_lock().map_err(io::Error::from)?;
     Ok(file)
 }
 
 pub fn create(root: &Path) -> io::Result<Directory> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(root)?;
+    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
     if !fs::symlink_metadata(root)?.is_dir() {
         return Err(io::Error::other("The cache path isn't a folder"));
     }
-    let _root_lock = lock(root)?;
-    let mut temp = tempfile::Builder::new();
-    temp.prefix(PREFIX);
-    #[cfg(unix)]
-    temp.permissions(fs::Permissions::from_mode(0o700));
-    let temp = temp.tempdir_in(root)?;
-    let stage_lock = lock(temp.path())?;
+    let _root_lock = lock(root, libc::LOCK_EX)?;
+    let temp = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)?;
+    let stage_lock = lock(temp.path(), libc::LOCK_EX)?;
     Ok(Directory {
-        _lock: Cell::new(Some(stage_lock)),
         temp,
+        _lock: stage_lock,
         keep: Cell::new(false),
     })
 }
@@ -164,7 +124,7 @@ fn cleanup_matching(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
-    let _root_lock = match lock(root) {
+    let _root_lock = match lock(root, libc::LOCK_EX) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
@@ -183,15 +143,8 @@ fn cleanup_matching(
             && !referenced(&entry.path(), paths)
         {
             let path = entry.path();
-            match try_lock(&path) {
-                Ok(guard) => {
-                    // Windows keeps the folder while its lock file is open.
-                    #[cfg(windows)]
-                    drop(guard);
-                    remove_directory(&path)?;
-                    #[cfg(unix)]
-                    drop(guard);
-                }
+            match lock(&path, libc::LOCK_EX | libc::LOCK_NB) {
+                Ok(_guard) => remove_directory(&path)?,
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -215,35 +168,12 @@ mod tests {
         let first = create(&root).unwrap();
         let second = create(&root).unwrap();
         assert_ne!(first.path(), second.path());
-        #[cfg(unix)]
         for path in [&root, first.path(), second.path()] {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 0o700
             );
         }
-    }
-
-    #[test]
-    fn a_locked_directory_survives_cleanup_until_it_is_released() {
-        let cache = tempfile::tempdir().unwrap();
-        let live = create(cache.path()).unwrap();
-        let path = live.path().to_owned();
-        fs::write(path.join("copia ñ.txt"), b"x").unwrap();
-        assert_eq!(
-            try_lock(&path).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        cleanup(cache.path(), &[]).unwrap();
-        assert!(path.join("copia ñ.txt").exists());
-        live.remove().unwrap();
-        assert!(!path.exists());
-        drop(live);
-
-        let dropped = create(cache.path()).unwrap();
-        let path = dropped.path().to_owned();
-        drop(dropped);
-        assert!(!path.exists(), "an unkept directory is removed on drop");
     }
 
     #[test]

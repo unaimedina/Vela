@@ -3,8 +3,9 @@
 use std::{
     collections::HashSet,
     ffi::OsString,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions},
     io::{self, Read, Seek, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     thread,
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::{Entry, EntryKind, Error, Session, config::Server, path::remote, platform};
+use crate::{Entry, EntryKind, Error, Session, config::Server};
 
 pub const CONFIRM_SIZE: u64 = 100_000_000;
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -137,13 +138,11 @@ impl IndexWriter {
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
-    platform::private_dir_builder()
-        .recursive(true)
-        .create(path)?;
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(io::Error::other("The cache path isn't a folder"));
     }
-    platform::set_mode(path, 0o700)
+    fs::set_permissions(path, Permissions::from_mode(0o700))
 }
 
 fn valid_component(id: &str) -> bool {
@@ -151,26 +150,20 @@ fn valid_component(id: &str) -> bool {
         && id != ".lock"
 }
 
-#[cfg(not(windows))]
 pub fn default_root(app_name: &str) -> io::Result<PathBuf> {
     std::env::home_dir()
         .map(|home| home.join("Library/Caches").join(app_name).join("edit"))
         .ok_or_else(|| io::Error::other("Cache folder not found"))
 }
 
-/// `%LOCALAPPDATA%\<app>\edit-cache`, which stays on this computer.
-#[cfg(windows)]
-pub fn default_root(app_name: &str) -> io::Result<PathBuf> {
-    crate::config::windows_known_folder("LOCALAPPDATA", "AppData/Local")
-        .map(|dir| dir.join(app_name).join("edit-cache"))
-}
-
 fn lock_root(root: &Path) -> io::Result<File> {
-    let lock = platform::no_follow(platform::create_mode(
-        OpenOptions::new().write(true).create(true).truncate(false),
-        0o600,
-    ))
-    .open(root.join(".lock"))?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(root.join(".lock"))?;
     lock.try_lock().map_err(io::Error::from)?;
     Ok(lock)
 }
@@ -215,8 +208,8 @@ impl Edit {
         let path = relative.strip_prefix(&self.target.server_id).ok()?;
         let mut parts = path.components();
         (valid_component(&self.target.server_id)
-            && crate::path::is_remote_absolute(&self.target.remote_path)
-            && crate::path::is_remote_absolute(&self.canonical_remote)
+            && self.target.remote_path.is_absolute()
+            && self.canonical_remote.is_absolute()
             && matches!(parts.next(), Some(Component::Normal(id)) if id.as_encoded_bytes().starts_with(b"edit-"))
             && matches!(parts.next(), Some(Component::Normal(_)))
             && parts.next().is_none()
@@ -390,11 +383,10 @@ impl Index {
         }
         let parent = self.root.join(&target.server_id);
         private_dir(&parent)?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("edit-");
-        #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        builder.tempdir_in(parent)
+        tempfile::Builder::new()
+            .prefix("edit-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(parent)
     }
 
     fn save(&self) -> io::Result<()> {
@@ -594,23 +586,11 @@ fn version(meta: &Metadata) -> io::Result<LocalVersion> {
     if !meta.is_file() {
         return Err(io::Error::other("The local copy isn't a file"));
     }
-    #[cfg(unix)]
-    let (device, inode, ctime) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino(), (meta.ctime(), meta.ctime_nsec()))
-    };
-    // Stable Rust exposes no file ID on Windows. The creation time changes
-    // when an editor replaces the file, and the write time on every save.
-    #[cfg(windows)]
-    let (device, inode, ctime) = {
-        use std::os::windows::fs::MetadataExt;
-        (0, meta.creation_time(), (meta.last_write_time() as i64, 0))
-    };
     Ok(LocalVersion {
         stamp: Stamp::local(meta)?,
-        device,
-        inode,
-        ctime,
+        device: meta.dev(),
+        inode: meta.ino(),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
     })
 }
 
@@ -621,12 +601,10 @@ fn read_content(path: &Path, copy: impl Write) -> io::Result<(LocalVersion, Stri
 }
 
 fn read_version(path: &Path, mut copy: impl Write, expected: &LocalVersion) -> io::Result<String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // O_NONBLOCK keeps a FIFO swapped in for the copy from blocking the read.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let mut file = platform::no_follow(&mut options).open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     if &version(&file.metadata()?)? != expected {
         return Err(io::ErrorKind::WouldBlock.into());
     }
@@ -679,8 +657,8 @@ impl Edit {
         if first.stamp == self.baseline.local {
             let hash = read_version(path, io::sink(), &first)?;
             if hash == self.baseline.sha256 {
-                if platform::mode(&metadata).is_some_and(|mode| mode & 0o777 != 0o600) {
-                    platform::set_mode(path, 0o600)?;
+                if metadata.mode() & 0o777 != 0o600 {
+                    fs::set_permissions(path, Permissions::from_mode(0o600))?;
                 }
                 return Ok(None);
             }
@@ -697,8 +675,8 @@ impl Edit {
             output.rewind()?;
             (SnapshotBody::File(output), result)
         };
-        if platform::mode(&metadata).is_some_and(|mode| mode & 0o777 != 0o600) {
-            platform::set_mode(path, 0o600)?;
+        if metadata.mode() & 0o777 != 0o600 {
+            fs::set_permissions(path, Permissions::from_mode(0o600))?;
         }
         Ok((sha256 != self.baseline.sha256).then_some(Snapshot {
             body,
@@ -719,10 +697,8 @@ impl OpenRemote {
         session
             .run(move |sftp| async move {
                 let mut fs = sftp.fs();
-                let (entry, canonical) = tokio::join!(
-                    crate::sftp::stat(&sftp, &path),
-                    fs.canonicalize(remote(&path))
-                );
+                let (entry, canonical) =
+                    tokio::join!(crate::sftp::stat(&sftp, &path), fs.canonicalize(&path));
                 let stamp = Stamp::remote(&entry?).ok_or_else(|| {
                     Error::Sftp(
                         "Editing requires a regular file with a modification time and size".into(),
@@ -772,7 +748,7 @@ impl OpenRemote {
     ) -> Result<String, Error> {
         let mut hash = Sha256::new();
         crate::sftp::check_cancel(cancel)?;
-        let source = sftp.open(remote(path)).await?;
+        let source = sftp.open(path).await?;
         let mut local = tokio::fs::File::from_std(local);
         crate::sftp::read_file(
             source,
@@ -925,7 +901,7 @@ pub(crate) async fn upload(
     let mut sftp_fs = sftp.fs();
     let (existing, resolved) = tokio::join!(
         crate::transfer::remote_existing(sftp, path),
-        sftp_fs.canonicalize(remote(path)),
+        sftp_fs.canonicalize(path),
     );
     let stamp = existing?.as_ref().and_then(Stamp::remote);
     if stamp != Some(expected) || resolved? != canonical {
@@ -938,7 +914,7 @@ pub(crate) async fn upload(
         .options()
         .read(true)
         .write(true)
-        .open(remote(canonical))
+        .open(canonical)
         .await?;
     let metadata = destination.metadata().await?;
     let actual = Stamp::remote(&crate::sftp::entry(OsString::new(), metadata));
@@ -1186,10 +1162,7 @@ mod tests {
             index.put(row.clone()).unwrap();
         }
         fs::write(&unobserved.local_path, b"unsaved by watcher").unwrap();
-        assert!(
-            platform::mode(&fs::metadata(dir.join(INDEX)).unwrap())
-                .is_none_or(|mode| mode & 0o777 == 0o600)
-        );
+        assert_eq!(fs::metadata(dir.join(INDEX)).unwrap().mode() & 0o777, 0o600);
         assert!(
             Index::load(dir.clone(), root.clone()).is_err(),
             "cache must have a single writer"

@@ -1,7 +1,3 @@
-//! Integration tests against a loopback OpenSSH server. They need `/usr/sbin/sshd`,
-//! Unix sockets and `ControlMaster`, so they only run on Unix.
-#![cfg(unix)]
-
 use std::{
     fs::{self, File},
     future::Future,

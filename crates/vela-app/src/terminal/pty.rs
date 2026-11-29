@@ -17,7 +17,6 @@ impl Process {
     pub fn spawn(
         program: &str,
         args: Vec<OsString>,
-        env: Vec<(String, String)>,
         grid: Grid,
         listener: Listener,
         size: WindowSize,
@@ -29,20 +28,13 @@ impl Process {
                     .map_err(|_| io::Error::other("SSH argument isn't valid UTF-8"))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let mut variables: std::collections::HashMap<_, _> =
-            [("TERM".into(), "xterm-256color".into())].into();
-        variables.extend(env);
         let options = Options {
             shell: Some(Shell::new(program.into(), args)),
-            env: variables,
+            env: [("TERM".into(), "xterm-256color".into())].into(),
             drain_on_exit: true,
-            // Quote each argument for the Windows command line.
-            #[cfg(windows)]
-            escape_args: true,
             ..Options::default()
         };
         let pty = tty::new(&options, size, 0)?;
-        #[cfg(unix)]
         let pid = pty.child().id();
         let event_loop = EventLoop::new(grid, listener.clone(), pty, options.drain_on_exit, false)?;
         let sender = event_loop.channel();
@@ -53,8 +45,6 @@ impl Process {
             if let Ok(state) = reader.join() {
                 // A multiplexed ssh can stay in a blocking read after SIGHUP.
                 // Terminate any unreaped child before Pty::drop waits for it.
-                // Dropping the ConPTY on Windows closes its process instead.
-                #[cfg(unix)]
                 terminate_child(pid);
                 drop(state);
             }
@@ -90,7 +80,6 @@ pub(super) fn input(sender: &Option<EventLoopSender>, bytes: String) {
     }
 }
 
-#[cfg(unix)]
 fn terminate_child(pid: u32) {
     // The reader has joined, so nothing else reaps this Child. Confirm that
     // it is still ours without reaping it or signalling a recycled PID.

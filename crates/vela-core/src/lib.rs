@@ -8,7 +8,6 @@ pub mod edit;
 mod error;
 pub mod local;
 pub mod path;
-pub mod platform;
 mod session;
 pub mod settings;
 mod sftp;
@@ -18,8 +17,8 @@ pub use error::Error;
 pub use session::{Client, ConnectCancel, Session};
 pub use sftp::{Entry, EntryKind};
 pub use ssh::{
-    Auth, ConnectionSpec, TerminalCommand, bitwarden_agent_sockets, run_script_command,
-    shell_quote, ssh_program, terminal_start_command,
+    Auth, ConnectionSpec, bitwarden_agent_sockets, run_script_command, shell_quote,
+    terminal_start_command,
 };
 
 pub mod transfer;
