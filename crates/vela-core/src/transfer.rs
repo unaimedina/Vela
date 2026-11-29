@@ -145,6 +145,16 @@ pub struct Cancel {
     signal: async_channel::Sender<()>,
 }
 
+impl Default for Cancel {
+    /// A token no job listens to, for placeholders and tests.
+    fn default() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            signal: async_channel::bounded(1).0,
+        }
+    }
+}
+
 impl Cancel {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Relaxed);
@@ -1128,7 +1138,7 @@ impl Work {
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<PreparedFile<'a>, Error> {
         let overwrite = matches!(handling, FileTarget::Overwrite(_));
-        let FileMetadata { mode, mtime, size } = metadata;
+        let FileMetadata { mode, mtime, .. } = metadata;
         let metadata = remote_metadata(mode.filter(|_| !overwrite), mtime)?;
         let part = if overwrite {
             target.to_path_buf()
@@ -1168,18 +1178,7 @@ impl Work {
             }
         };
         let result = async {
-            if !overwrite && size.is_some_and(|size| size > sftp::PIPELINE_THRESHOLD) {
-                sftp::write_staged(&mut source, &output, progress, &self.cancel.flag).await?;
-            } else {
-                sftp::write_file(
-                    &mut source,
-                    &mut output,
-                    progress,
-                    &self.cancel.flag,
-                    !overwrite,
-                )
-                .await?;
-            }
+            sftp::write_file(&mut source, &mut output, progress, &self.cancel.flag).await?;
             self.cancel.check()?;
             Ok::<_, Error>(())
         }
